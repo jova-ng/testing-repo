@@ -1,0 +1,2585 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# install.sh — overwrites src/index.js, src/composio.js, src/cloudflare.js
+# Usage:  bash install.sh
+set -e
+mkdir -p src
+
+cat > src/cloudflare.js <<'__CF_EOF__'
+// src/cloudflare.js
+// Cloudflare Workers AI helpers (text, vision, image, JSON extraction).
+// Termux / Node.js v24 friendly: ES modules only, global fetch, no require().
+
+const ACCOUNT = process.env.CLOUDFLARE_ACCOUNT_ID;
+const TOKEN = process.env.CLOUDFLARE_API_TOKEN;
+
+const TEXT_MODEL = process.env.CLOUDFLARE_TEXT_MODEL || "@cf/meta/llama-3.1-8b-instruct";
+const VISION_MODEL = process.env.CLOUDFLARE_VISION_MODEL || "@cf/meta/llama-3.2-11b-vision-instruct";
+const IMAGE_MODEL = process.env.CLOUDFLARE_IMAGE_MODEL || "@cf/black-forest-labs/flux-1-schnell";
+const EDIT_MODEL = process.env.CLOUDFLARE_EDIT_MODEL || "@cf/black-forest-labs/flux-1-schnell";
+
+function assertCreds() {
+  if (!ACCOUNT || !TOKEN) {
+    throw new Error("Missing Cloudflare credentials (CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN)");
+  }
+}
+
+async function runModel(model, body, { timeoutMs = 60000 } = {}) {
+  assertCreds();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/ai/run/${model}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      }
+    );
+
+    const raw = await res.text();
+    let json;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      throw new Error(`Cloudflare ${model}: non-JSON response (HTTP ${res.status})`);
+    }
+
+    if (!res.ok || json.success === false) {
+      const msg = json?.errors?.[0]?.message || json?.error || `HTTP ${res.status}`;
+      throw new Error(`Cloudflare ${model}: ${msg}`);
+    }
+    return json.result;
+  } catch (err) {
+    if (err.name === "AbortError") throw new Error(`Cloudflare ${model}: request timed out`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Pull the first balanced JSON object/array out of a model response.
+ * Handles ```json fences, leading prose, trailing prose, and trailing commas.
+ */
+export function extractJson(text) {
+  if (text === null || text === undefined) return null;
+  if (typeof text === "object") return text;
+
+  let s = String(text).trim();
+  s = s.replace(/```json/gi, "").replace(/```/g, "").trim();
+
+  const firstObj = s.indexOf("{");
+  const firstArr = s.indexOf("[");
+  let start = -1;
+  let open = "{";
+  let close = "}";
+
+  if (firstObj === -1 && firstArr === -1) return null;
+  if (firstObj === -1) {
+    start = firstArr;
+    open = "[";
+    close = "]";
+  } else if (firstArr === -1) {
+    start = firstObj;
+  } else if (firstArr < firstObj) {
+    start = firstArr;
+    open = "[";
+    close = "]";
+  } else {
+    start = firstObj;
+  }
+
+  // Walk forward tracking depth so we stop at the matching bracket.
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let end = -1;
+
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === open) depth++;
+    else if (ch === close) {
+      depth--;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+
+  if (end === -1) end = s.lastIndexOf(close);
+  if (end === -1) return null;
+
+  let candidate = s.slice(start, end + 1);
+
+  const attempts = [
+    candidate,
+    candidate.replace(/,\s*([}\]])/g, "$1"),
+    candidate.replace(/,\s*([}\]])/g, "$1").replace(/'/g, '"'),
+  ];
+
+  for (const attempt of attempts) {
+    try {
+      return JSON.parse(attempt);
+    } catch {
+      /* try next */
+    }
+  }
+  return null;
+}
+
+export async function textReply(prompt, system, options = {}) {
+  const r = await runModel(TEXT_MODEL, {
+    messages: [
+      { role: "system", content: system || "You are a concise WhatsApp AI assistant." },
+      { role: "user", content: prompt },
+    ],
+    max_tokens: options.maxTokens ?? 1024,
+    temperature: options.temperature ?? 0.3,
+  });
+  return typeof r === "string" ? r : r?.response ?? "";
+}
+
+/**
+ * Ask the model for JSON and always return a parsed object (or null).
+ * Retries once with a stricter instruction if the first answer is unparseable.
+ */
+export async function jsonReply(prompt, system, options = {}) {
+  const strictSystem =
+    system ||
+    "You are a strict JSON API. You reply with ONE valid JSON object and nothing else. No markdown, no commentary.";
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const suffix =
+      attempt === 0
+        ? ""
+        : "\n\nYour previous answer was not valid JSON. Reply with ONLY the JSON object, no prose, no code fences.";
+
+    const raw = await textReply(prompt + suffix, strictSystem, {
+      maxTokens: options.maxTokens ?? 512,
+      temperature: 0,
+    });
+
+    const parsed = extractJson(raw);
+    if (parsed && typeof parsed === "object") return parsed;
+  }
+  return null;
+}
+
+export async function visionReply(base64Image, question) {
+  const r = await runModel(VISION_MODEL, {
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: question },
+          { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64Image}` } },
+        ],
+      },
+    ],
+  });
+  return typeof r === "string" ? r : r?.response ?? "";
+}
+
+export async function generateImage(prompt) {
+  const r = await runModel(IMAGE_MODEL, { prompt });
+  if (!r?.image) throw new Error("No image returned");
+  return r.image;
+}
+
+export async function editImage(base64Image, prompt) {
+  assertCreds();
+  const form = new FormData();
+  form.append("prompt", prompt);
+  const buffer = Buffer.from(base64Image, "base64");
+  form.append("input_image_0", new Blob([buffer], { type: "image/jpeg" }), "image.jpg");
+
+  const res = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/ai/run/${EDIT_MODEL}`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TOKEN}` },
+      body: form,
+    }
+  );
+  const json = await res.json();
+  if (!res.ok || json.success === false) {
+    throw new Error(`Edit failed: ${json?.errors?.[0]?.message || res.status}`);
+  }
+  if (json.result?.image) return json.result.image;
+  throw new Error("No image returned");
+}
+
+export function formatForWhatsApp(text) {
+  if (!text) return "";
+  let formatted = String(text);
+
+  // Markdown headings -> bold
+  formatted = formatted.replace(/^#{1,6}\s*(.+)$/gm, "*$1*");
+  // **bold** -> *bold*
+  formatted = formatted.replace(/\*\*(.+?)\*\*/g, "*$1*");
+  // [label](url) -> label (url)
+  formatted = formatted.replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)");
+  // Inline code -> quotes
+  formatted = formatted.replace(/`/g, "'");
+  // Collapse 3+ newlines
+  formatted = formatted.replace(/\n{3,}/g, "\n\n");
+
+  return formatted.trim();
+}
+
+export async function extractReminder(text) {
+  const systemPrompt = `Extract reminder info. Output ONLY JSON: {"is_reminder": true, "task": "task", "minutes": 5} or {"is_reminder": false}.`;
+  try {
+    const parsed = await jsonReply(text, systemPrompt, { maxTokens: 120 });
+    if (parsed && parsed.is_reminder && parsed.task && parsed.minutes) {
+      return {
+        is_reminder: true,
+        task: String(parsed.task),
+        minutes: Number(parsed.minutes) || 0,
+      };
+    }
+    return { is_reminder: false };
+  } catch {
+    return { is_reminder: false };
+  }
+}
+
+export async function simpleRouter(text) {
+  const systemPrompt = `You are an AI search router. Your ONLY job is to decide if a question requires a web search.
+RULES:
+1. SEARCH if the answer changes over time (news, weather, current prices, exchange rates, today's date, recent events).
+2. CHAT if it's a historical fact, definition, creative writing, or general conversation.
+DO NOT answer the question. Output ONLY ONE WORD: SEARCH or CHAT.`;
+
+  try {
+    const r = await textReply(text, systemPrompt, { maxTokens: 8, temperature: 0 });
+    const response = String(r || "").trim().toUpperCase();
+    if (response.includes("SEARCH")) return { action: "search", query: text };
+    return { action: "chat", query: text };
+  } catch {
+    return { action: "chat", query: text };
+  }
+}
+__CF_EOF__
+
+cat > src/composio.js <<'__COMP_EOF__'
+// src/composio.js
+// Deterministic Composio orchestrator — full Gmail + GitHub read/write coverage.
+//
+// Design: the 8B model NEVER chooses the tool. Intent detection is hardcoded
+// (scored regex rules) and maps to a REAL Composio slug. The model is used only
+// to extract arguments for an already-chosen tool, and every argument is
+// coerced to the type the tool's schema declares before it reaches Composio.
+//
+// Termux / Node.js v24: ES modules only, no require().
+
+import { Composio } from "@composio/core";
+import { jsonReply } from "./cloudflare.js";
+
+const composio = new Composio({ apiKey: process.env.COMPOSIO_API_KEY });
+
+const AUTH_IDS = {
+  gmail: process.env.COMPOSIO_GMAIL_AUTH_ID,
+  github: process.env.COMPOSIO_GITHUB_AUTH_ID,
+};
+
+/* ================================================================== *
+ * 1. Session cache
+ * ================================================================== */
+
+const sessionCache = new Map();
+
+async function getSession(userId, toolkit) {
+  const key = `${userId}::${toolkit}`;
+  const cached = sessionCache.get(key);
+  if (cached) return cached;
+
+  const session = await composio.create(userId, { toolkits: [toolkit] });
+  sessionCache.set(key, session);
+  return session;
+}
+
+function dropSession(userId, toolkit) {
+  sessionCache.delete(`${userId}::${toolkit}`);
+}
+
+/* ================================================================== *
+ * 2. Value coercion helpers
+ * ================================================================== */
+
+/** Force any value into a clean plain string. Fixes "body sent as an object". */
+export function toPlainString(value) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    return value.map((v) => toPlainString(v)).filter(Boolean).join("\n").trim();
+  }
+  if (typeof value === "object") {
+    for (const key of ["text", "body", "content", "value", "message", "plain", "html", "query"]) {
+      if (typeof value[key] === "string" && value[key].trim()) return value[key].trim();
+    }
+    const parts = Object.values(value)
+      .map((v) => (typeof v === "string" ? v : ""))
+      .filter(Boolean);
+    if (parts.length) return parts.join("\n").trim();
+    return "";
+  }
+  return String(value).trim();
+}
+
+/** First e-mail address found in a value. */
+export function toEmail(value) {
+  const s = toPlainString(value);
+  const m = s.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+  return m ? m[0] : "";
+}
+
+/** Positive integer, clamped, with default. */
+export function toInt(value, fallback, min = 1, max = 100) {
+  const n = Number.parseInt(toPlainString(value), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(n, min), max);
+}
+
+/** Comma / newline separated string -> clean string array. */
+export function toList(value) {
+  if (Array.isArray(value)) {
+    return value.map((v) => toPlainString(v)).filter(Boolean);
+  }
+  return toPlainString(value)
+    .split(/[,\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Boolean from string/number/boolean. */
+export function toBool(value, fallback = false) {
+  if (typeof value === "boolean") return value;
+  const s = toPlainString(value).toLowerCase();
+  if (["true", "1", "yes", "y", "on"].includes(s)) return true;
+  if (["false", "0", "no", "n", "off"].includes(s)) return false;
+  return fallback;
+}
+
+/** Drop empty values so Composio never receives junk params. */
+function pruneArgs(args) {
+  const out = {};
+  for (const [k, v] of Object.entries(args || {})) {
+    if (v === null || v === undefined) continue;
+    if (typeof v === "string" && v.trim() === "") continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/* ================================================================== *
+ * 3. Schema guard — keeps arguments inside what the tool accepts
+ * ================================================================== */
+
+const schemaCache = new Map();
+
+function readSchemaProps(schema) {
+  if (!schema || typeof schema !== "object") return null;
+  const candidates = [
+    schema.inputParameters?.properties,
+    schema.input_parameters?.properties,
+    schema.inputParameters,
+    schema.parameters?.properties,
+    schema.properties,
+  ];
+  for (const c of candidates) {
+    if (c && typeof c === "object" && !Array.isArray(c)) {
+      const keys = Object.keys(c);
+      if (keys.length && keys.every((k) => c[k] && typeof c[k] === "object")) return c;
+    }
+  }
+  return null;
+}
+
+async function getToolProps(slug) {
+  if (schemaCache.has(slug)) return schemaCache.get(slug);
+  let props = null;
+  try {
+    const tool = await composio.tools.getRawComposioToolBySlug(slug);
+    props = readSchemaProps(tool);
+  } catch {
+    props = null;
+  }
+  schemaCache.set(slug, props);
+  return props;
+}
+
+function coerceBySchema(value, spec) {
+  const type = Array.isArray(spec?.type) ? spec.type[0] : spec?.type;
+  switch (type) {
+    case "integer":
+    case "number":
+      return Number(toPlainString(value)) || 0;
+    case "boolean":
+      return toBool(value);
+    case "array": {
+      if (Array.isArray(value)) return value;
+      const items = spec?.items?.type;
+      const list = toList(value);
+      return items === "integer" || items === "number" ? list.map((v) => Number(v)) : list;
+    }
+    case "string":
+      return toPlainString(value);
+    default:
+      return value;
+  }
+}
+
+/**
+ * Trim args to the keys the tool actually declares and coerce their types.
+ * If the schema cannot be fetched, args pass through untouched (never blocks).
+ */
+async function sanitizeToSchema(slug, args) {
+  const props = await getToolProps(slug);
+  if (!props) return pruneArgs(args);
+
+  const out = {};
+  for (const [k, v] of Object.entries(args || {})) {
+    if (v === null || v === undefined) continue;
+    const spec = props[k];
+    // Declared key: coerce to its type. Undeclared: keep as-is rather than
+    // silently dropping something the tool may accept under an alias.
+    out[k] = spec ? coerceBySchema(v, spec) : v;
+  }
+  return pruneArgs(out);
+}
+
+/* ================================================================== *
+ * 4. Argument extraction (model used ONLY for values)
+ * ================================================================== */
+
+const EXTRACT_SYSTEM =
+  "You extract arguments for an API call. Reply with ONE JSON object only. " +
+  "Every value must be a plain string or a plain number. Never nest objects. " +
+  "If a value is unknown, use an empty string.";
+
+async function extractArgs(prompt, keys, example) {
+  const ask =
+    `User request: """${prompt}"""\n\n` +
+    `Return JSON with exactly these keys:\n${keys}\n\n` +
+    `Example output: ${example}\n\n` +
+    `Rules: plain strings/numbers only (no objects, no arrays), no markdown, no explanation.`;
+
+  const parsed = await jsonReply(ask, EXTRACT_SYSTEM, { maxTokens: 400 });
+  return parsed && typeof parsed === "object" ? parsed : {};
+}
+
+/** Deterministic email parsing so a bad model answer never blocks the action. */
+function fallbackEmailParts(prompt) {
+  const text = String(prompt || "");
+  const recipient = toEmail(text);
+
+  let subject = "";
+  const subjectMatch = text.match(/\bsubject\s*(?:is|:|=)\s*["']?([^"'\n]+)/i);
+  if (subjectMatch) subject = subjectMatch[1].trim();
+  if (!subject) {
+    const aboutMatch = text.match(/\b(?:about|regarding|re:)\s+["']?([^"'\n.]+)/i);
+    if (aboutMatch) subject = aboutMatch[1].trim();
+  }
+
+  let body = "";
+  const bodyMatch = text.match(/\b(?:saying|body|message|content|that says)\s*(?:is|:|=)?\s*["']?([\s\S]+)$/i);
+  if (bodyMatch) body = bodyMatch[1].trim();
+  if (!body) body = text.trim();
+
+  return { recipient_email: recipient, subject, body };
+}
+
+/** owner/repo from "owner/repo", a GitHub URL, or model output. */
+export function parseRepoRef(prompt, extracted = {}) {
+  let owner = toPlainString(extracted.owner);
+  let repo = toPlainString(extracted.repo);
+  if (owner && repo) return { owner, repo };
+
+  const text = String(prompt || "");
+  const urlMatch = text.match(/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)/i);
+  if (urlMatch) return { owner: urlMatch[1], repo: urlMatch[2].replace(/\.git$/i, "") };
+
+  const slashMatch = text.match(/\b([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\b/);
+  if (slashMatch && !slashMatch[1].includes("@") && !slashMatch[1].includes(".")) {
+    return { owner: slashMatch[1], repo: slashMatch[2].replace(/\.git$/i, "") };
+  }
+  return { owner, repo };
+}
+
+/* ================================================================== *
+ * 5. Response unwrapping
+ * ================================================================== */
+
+/** Recursively collect every array of objects anywhere in a payload. */
+export function collectArrays(node, out = [], depth = 0) {
+  if (!node || depth > 8) return out;
+
+  if (Array.isArray(node)) {
+    if (node.some((v) => v && typeof v === "object")) out.push(node);
+    for (const item of node) collectArrays(item, out, depth + 1);
+    return out;
+  }
+  if (typeof node === "object") {
+    for (const value of Object.values(node)) collectArrays(value, out, depth + 1);
+  }
+  return out;
+}
+
+/** Array whose items best satisfy the predicate. */
+export function pickArray(payload, predicate) {
+  const arrays = collectArrays(payload);
+  let best = null;
+  let bestScore = 0;
+  for (const arr of arrays) {
+    let score = 0;
+    for (const item of arr) if (predicate(item)) score++;
+    if (score > bestScore) {
+      bestScore = score;
+      best = arr;
+    }
+  }
+  return bestScore > 0 ? best : null;
+}
+
+/** First non-empty value found by recursively searching for any of `names`. */
+export function deepFind(node, names, depth = 0) {
+  if (!node || typeof node !== "object" || depth > 8) return undefined;
+  for (const name of names) {
+    if (node[name] !== undefined && node[name] !== null) return node[name];
+  }
+  for (const value of Object.values(node)) {
+    if (value && typeof value === "object") {
+      const found = deepFind(value, names, depth + 1);
+      if (found !== undefined && found !== null) return found;
+    }
+  }
+  return undefined;
+}
+
+function readHeader(message, name) {
+  const wanted = name.toLowerCase();
+  const sources = [message?.payload?.headers, message?.headers, message?.messageHeaders];
+  for (const headers of sources) {
+    if (!Array.isArray(headers)) continue;
+    for (const h of headers) {
+      const key = (h?.name || h?.key || "").toLowerCase();
+      if (key === wanted) return toPlainString(h?.value ?? h?.val);
+    }
+  }
+  return "";
+}
+
+function firstString(...values) {
+  for (const v of values) {
+    const s = toPlainString(v);
+    if (s) return s;
+  }
+  return "";
+}
+
+function shorten(text, max) {
+  const s = toPlainString(text).replace(/\s+/g, " ").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+/* ================================================================== *
+ * 6. Formatters — clean WhatsApp *bold* output, never raw JSON
+ * ================================================================== */
+
+export function formatGmailList(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return "📭 *No emails found.*";
+
+  const lines = [`📧 *${messages.length} email${messages.length === 1 ? "" : "s"}*`, ""];
+  messages.forEach((m, i) => {
+    const from = firstString(readHeader(m, "From"), m?.sender, m?.from) || "Unknown sender";
+    const subject = firstString(readHeader(m, "Subject"), m?.subject) || "(no subject)";
+    const date = firstString(readHeader(m, "Date"), m?.date, m?.internalDate, m?.messageTimestamp);
+    const snippet = shorten(firstString(m?.snippet, m?.messageText, m?.preview?.body, m?.preview, m?.body), 140);
+    const id = firstString(m?.messageId, m?.id, m?.message_id);
+
+    lines.push(`*${i + 1}. ${subject}*`);
+    lines.push(`_From:_ ${shorten(from, 60)}`);
+    if (date) lines.push(`_Date:_ ${shorten(date, 40)}`);
+    if (snippet) lines.push(snippet);
+    if (id) lines.push(`_ID:_ ${id}`);
+    lines.push("");
+  });
+  return lines.join("\n").trim();
+}
+
+export function formatEmailDetail(message) {
+  if (!message || typeof message !== "object") return "📭 *No message found.*";
+
+  const subject = firstString(readHeader(message, "Subject"), message?.subject) || "(no subject)";
+  const from = firstString(readHeader(message, "From"), message?.sender) || "Unknown";
+  const to = firstString(readHeader(message, "To"));
+  const date = firstString(readHeader(message, "Date"), message?.date);
+  const id = firstString(message?.messageId, message?.id);
+
+  let body = firstString(message?.body, message?.text, message?.plain, message?.snippet);
+
+  if (!body) {
+    const walk = (node, depth = 0) => {
+      if (!node || depth > 8) return "";
+      if (typeof node === "string") return node;
+      if (typeof node === "object") {
+        if (typeof node.body === "string") return node.body;
+        if (typeof node.data === "string" && node.size) {
+          try {
+            return Buffer.from(node.data, "base64").toString("utf8");
+          } catch {
+            return "";
+          }
+        }
+        for (const v of Object.values(node)) {
+          const found = walk(v, depth + 1);
+          if (found) return found;
+        }
+      }
+      return "";
+    };
+    body = walk(message);
+  }
+
+  const lines = [`📧 *${subject}*`, `_From:_ ${from}`];
+  if (to) lines.push(`_To:_ ${to}`);
+  if (date) lines.push(`_Date:_ ${date}`);
+  if (id) lines.push(`_ID:_ ${id}`);
+  lines.push("");
+  lines.push(shorten(body, 2500) || "_(no body)_");
+  return lines.join("\n").trim();
+}
+
+export function formatThreadList(threads) {
+  if (!Array.isArray(threads) || !threads.length) return "🧵 *No threads found.*";
+  const lines = [`🧵 *${threads.length} thread${threads.length === 1 ? "" : "s"}*`, ""];
+  threads.forEach((t, i) => {
+    const subject = firstString(t?.subject, t?.snippet) || "(no subject)";
+    const count = t?.messageCount ?? t?.message_count ?? (Array.isArray(t?.messages) ? t.messages.length : undefined);
+    const id = firstString(t?.threadId, t?.id);
+    lines.push(`*${i + 1}. ${shorten(subject, 80)}*`);
+    if (count !== undefined) lines.push(`_${count} message${count === 1 ? "" : "s"}_`);
+    if (id) lines.push(`_ID:_ ${id}`);
+    lines.push("");
+  });
+  return lines.join("\n").trim();
+}
+
+export function formatLabelList(labels) {
+  if (!Array.isArray(labels) || !labels.length) return "🏷️ *No labels found.*";
+  const lines = [`🏷️ *${labels.length} label${labels.length === 1 ? "" : "s"}*`, ""];
+  labels.forEach((l, i) => {
+    const name = firstString(l?.name) || "(unnamed)";
+    lines.push(`*${i + 1}. ${name}*${l?.type === "system" ? " _(system)_" : ""}`);
+  });
+  return lines.join("\n").trim();
+}
+
+export function formatDraftList(drafts) {
+  if (!Array.isArray(drafts) || !drafts.length) return "📝 *No drafts found.*";
+  const lines = [`📝 *${drafts.length} draft${drafts.length === 1 ? "" : "s"}*`, ""];
+  drafts.forEach((d, i) => {
+    const msg = d?.message || d;
+    const subject = firstString(readHeader(msg, "Subject"), msg?.subject) || "(no subject)";
+    const to = firstString(readHeader(msg, "To"), msg?.to);
+    const id = firstString(d?.draftId, d?.id, d?.draft_id);
+    lines.push(`*${i + 1}. ${subject}*`);
+    if (to) lines.push(`_To:_ ${to}`);
+    if (id) lines.push(`_ID:_ ${id}`);
+    lines.push("");
+  });
+  return lines.join("\n").trim();
+}
+
+export function formatRepoList(repos) {
+  if (!Array.isArray(repos) || !repos.length) return "📭 *No repositories found.*";
+  const lines = [`📦 *${repos.length} repositor${repos.length === 1 ? "y" : "ies"}*`, ""];
+  repos.forEach((r, i) => {
+    const name = firstString(r?.full_name, r?.name) || "unnamed";
+    const desc = shorten(firstString(r?.description), 120);
+    const url = firstString(r?.html_url, r?.url);
+    const lang = firstString(r?.language);
+    const stars = r?.stargazers_count ?? r?.stars;
+
+    lines.push(`*${i + 1}. ${name}*${r?.private ? " 🔒" : ""}`);
+    if (desc) lines.push(desc);
+    const meta = [];
+    if (lang) meta.push(lang);
+    if (stars !== undefined && stars !== null) meta.push(`⭐ ${stars}`);
+    if (meta.length) lines.push(`_${meta.join(" · ")}_`);
+    if (url) lines.push(url);
+    lines.push("");
+  });
+  return lines.join("\n").trim();
+}
+
+export function formatIssueList(issues) {
+  if (!Array.isArray(issues) || !issues.length) return "📭 *No issues found.*";
+  const lines = [`🐞 *${issues.length} issue${issues.length === 1 ? "" : "s"}*`, ""];
+  issues.forEach((it, i) => {
+    const title = firstString(it?.title) || "(no title)";
+    const number = it?.number;
+    const state = firstString(it?.state);
+    const user = firstString(it?.user?.login, it?.user);
+    const url = firstString(it?.html_url);
+    const body = shorten(firstString(it?.body), 300);
+
+    lines.push(`*${i + 1}. ${number ? `#${number} ` : ""}${title}*`);
+    const meta = [];
+    if (state) meta.push(state);
+    if (user) meta.push(`by ${user}`);
+    if (meta.length) lines.push(`_${meta.join(" · ")}_`);
+    if (body) lines.push(body);
+    if (url) lines.push(url);
+    lines.push("");
+  });
+  return lines.join("\n").trim();
+}
+
+export function formatPrList(prs) {
+  if (!Array.isArray(prs) || !prs.length) return "📭 *No pull requests found.*";
+  const lines = [`🔀 *${prs.length} pull request${prs.length === 1 ? "" : "s"}*`, ""];
+  prs.forEach((p, i) => {
+    const title = firstString(p?.title) || "(no title)";
+    const number = p?.number;
+    const state = firstString(p?.state);
+    const user = firstString(p?.user?.login);
+    const merged = p?.merged_at ? "merged" : p?.draft ? "draft" : null;
+    const url = firstString(p?.html_url);
+    const head = firstString(p?.head?.ref);
+    const base = firstString(p?.base?.ref);
+
+    lines.push(`*${i + 1}. ${number ? `#${number} ` : ""}${title}*`);
+    const meta = [];
+    if (merged) meta.push(merged);
+    else if (state) meta.push(state);
+    if (head && base) meta.push(`${head} → ${base}`);
+    if (user) meta.push(`by ${user}`);
+    if (meta.length) lines.push(`_${meta.join(" · ")}_`);
+    if (url) lines.push(url);
+    lines.push("");
+  });
+  return lines.join("\n").trim();
+}
+
+export function formatBranchList(branches) {
+  if (!Array.isArray(branches) || !branches.length) return "🌿 *No branches found.*";
+  const lines = [`🌿 *${branches.length} branch${branches.length === 1 ? "" : "es"}*`, ""];
+  branches.forEach((b, i) => {
+    const name = firstString(b?.name) || "(unnamed)";
+    const sha = firstString(b?.commit?.sha).slice(0, 7);
+    lines.push(`*${i + 1}. ${name}*${sha ? ` \`${sha}\`` : ""}`);
+  });
+  return lines.join("\n").replace(/`/g, "'").trim();
+}
+
+export function formatCommitList(commits) {
+  if (!Array.isArray(commits) || !commits.length) return "📭 *No commits found.*";
+  const lines = [`📝 *${commits.length} commit${commits.length === 1 ? "" : "s"}*`, ""];
+  commits.forEach((c, i) => {
+    const data = c?.commit || c;
+    const message = firstString(data?.message).split("\n")[0] || "(no message)";
+    const sha = firstString(c?.sha).slice(0, 7);
+    const author = firstString(data?.author?.name, c?.author?.login);
+    const date = firstString(data?.author?.date, c?.commit?.author?.date);
+
+    lines.push(`*${i + 1}. ${shorten(message, 90)}*`);
+    const meta = [];
+    if (sha) meta.push(sha);
+    if (author) meta.push(author);
+    if (date) meta.push(shorten(date, 24));
+    if (meta.length) lines.push(`_${meta.join(" · ")}_`);
+    lines.push("");
+  });
+  return lines.join("\n").trim();
+}
+
+export function formatUserList(users, label = "users") {
+  if (!Array.isArray(users) || !users.length) return "📭 *No users found.*";
+  const lines = [`👤 *${users.length} ${label}*`, ""];
+  users.forEach((u, i) => {
+    const login = firstString(u?.login, u?.username, u?.name) || "(unknown)";
+    const bio = shorten(firstString(u?.bio, u?.description), 100);
+    const url = firstString(u?.html_url);
+    lines.push(`*${i + 1}. ${login}*`);
+    if (bio) lines.push(bio);
+    if (url) lines.push(url);
+    lines.push("");
+  });
+  return lines.join("\n").trim();
+}
+
+export function formatGistList(gists) {
+  if (!Array.isArray(gists) || !gists.length) return "📭 *No gists found.*";
+  const lines = [`📄 *${gists.length} gist${gists.length === 1 ? "" : "s"}*`, ""];
+  gists.forEach((g, i) => {
+    const desc = firstString(g?.description) || "(no description)";
+    const files = g?.files ? Object.keys(g.files).slice(0, 3).join(", ") : "";
+    const url = firstString(g?.html_url);
+    lines.push(`*${i + 1}. ${shorten(desc, 70)}*`);
+    if (files) lines.push(`_Files:_ ${files}`);
+    if (url) lines.push(url);
+    lines.push("");
+  });
+  return lines.join("\n").trim();
+}
+
+export function formatFileContent(payload) {
+  const entries = pickArray(payload, (x) => typeof x?.name === "string" && (x?.type || x?.path));
+  if (entries && entries.length) {
+    const lines = [`📁 *${entries.length} item${entries.length === 1 ? "" : "s"}*`, ""];
+    for (const e of entries) {
+      lines.push(`${e.type === "dir" ? "📁" : "📄"} ${e.name}${e.size ? ` _(${e.size} bytes)_` : ""}`);
+    }
+    return lines.join("\n").trim();
+  }
+
+  const file = pickFileNode(payload);
+  if (file) {
+    let text = "";
+    if (file.encoding === "base64" || /^[A-Za-z0-9+/=\s]+$/.test(String(file.content).slice(0, 200))) {
+      try {
+        text = Buffer.from(file.content, "base64").toString("utf8");
+      } catch {
+        text = toPlainString(file.content);
+      }
+    } else {
+      text = toPlainString(file.content);
+    }
+    const name = firstString(file.name, file.path) || "file";
+    return `📄 *${name}*\n\n${shorten(text, 3000)}`;
+  }
+  return null;
+}
+
+function pickFileNode(node, depth = 0) {
+  if (!node || typeof node !== "object" || depth > 6) return null;
+  if (typeof node.content === "string" && node.content.length > 0) return node;
+  for (const v of Object.values(node)) {
+    const found = pickFileNode(v, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+function formatProfile(profile) {
+  if (!profile || typeof profile !== "object") return "👤 *Profile unavailable.*";
+  const email = firstString(profile?.emailAddress, profile?.email);
+  const total = deepFind(profile, ["messagesTotal", "messages_total"]);
+  const threads = deepFind(profile, ["threadsTotal", "threads_total"]);
+  const lines = ["👤 *Gmail profile*"];
+  if (email) lines.push(`_Email:_ ${email}`);
+  if (total !== undefined) lines.push(`_Messages:_ ${total}`);
+  if (threads !== undefined) lines.push(`_Threads:_ ${threads}`);
+  return lines.join("\n").trim();
+}
+
+function formatContacts(contacts) {
+  if (!Array.isArray(contacts) || !contacts.length) return "📭 *No contacts found.*";
+  const lines = [`👥 *${contacts.length} contact${contacts.length === 1 ? "" : "s"}*`, ""];
+  contacts.forEach((c, i) => {
+    const name = firstString(c?.names?.[0]?.displayName, c?.name, c?.displayName) || "(no name)";
+    const email = firstString(c?.emailAddresses?.[0]?.value, c?.email);
+    lines.push(`*${i + 1}. ${name}*${email ? `\n${email}` : ""}`);
+  });
+  return lines.join("\n").trim();
+}
+
+/* ================================================================== *
+ * 7. Tool execution
+ * ================================================================== */
+
+async function runTool(userId, toolkit, tool, args) {
+  const cleanArgs = await sanitizeToSchema(tool, args);
+  console.log(`[Composio] ${tool} ${JSON.stringify(cleanArgs)}`);
+
+  let session = await getSession(userId, toolkit);
+  let result;
+
+  try {
+    result = await session.execute(tool, cleanArgs);
+  } catch (err) {
+    console.warn(`[Composio] retrying after session reset: ${err.message}`);
+    dropSession(userId, toolkit);
+    session = await getSession(userId, toolkit);
+    result = await session.execute(tool, cleanArgs);
+  }
+
+  if (result?.resultType === "failed" || result?.error) {
+    const detail = toPlainString(result?.error) || "unknown error";
+    throw new Error(`${tool} failed: ${detail}`);
+  }
+  return result?.data ?? result;
+}
+
+/* ================================================================== *
+ * 8. Gmail action registry
+ * ================================================================== */
+
+const GMAIL = {
+  /* ---------------- read ---------------- */
+
+  list: {
+    tool: "GMAIL_FETCH_EMAILS",
+    score: (t) => {
+      let s = 0;
+      if (/\b(read|show|list|check|see|open|view)\b/.test(t)) s += 3;
+      if (/\b(inbox|unread|latest|recent|emails?|mails?|messages?)\b/.test(t)) s += 2;
+      if (/\ball\b.*\bemails?\b/.test(t)) s += 2;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"max_results": 5}`, `{"max_results": 5}`);
+      // CRITICAL: no q / label_ids unless the user explicitly asks to search.
+      return { max_results: toInt(a.max_results ?? a.maxResults, 5, 1, 25), verbose: false, include_payload: false };
+    },
+    format: (data) => {
+      const messages = pickArray(
+        data,
+        (m) => !!(m?.snippet || m?.payload || m?.headers || m?.subject || m?.messageId || m?.id)
+      );
+      return formatGmailList(messages || []);
+    },
+  },
+
+  search: {
+    tool: "GMAIL_FETCH_EMAILS",
+    score: (t) => {
+      let s = 0;
+      if (/\b(search|find|look for|filter|query)\b/.test(t)) s += 4;
+      if (/\bfrom:|subject:|has:attachment|newer_than|is:unread\b/.test(t)) s += 4;
+      if (/\b(emails?|mails?|inbox)\b/.test(t)) s += 1;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"query": "Gmail search syntax, e.g. from:x@y.com newer_than:7d", "max_results": 5}`,
+        `{"query": "from:github.com", "max_results": 5}`
+      );
+      const query = toPlainString(a.query) || toPlainString(prompt);
+      return {
+        q: query,
+        max_results: toInt(a.max_results ?? a.maxResults, 5, 1, 25),
+        verbose: false,
+        include_payload: false,
+      };
+    },
+    format: (data) => {
+      const messages = pickArray(
+        data,
+        (m) => !!(m?.snippet || m?.payload || m?.headers || m?.subject || m?.messageId || m?.id)
+      );
+      return formatGmailList(messages || []);
+    },
+  },
+
+  read_message: {
+    tool: "GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID",
+    score: (t) => {
+      let s = 0;
+      if (/\b(read|open|show|view|get|display)\b/.test(t) && /\b(message|email|mail)\b/.test(t)) s += 3;
+      if (/\b(message\s*id|msg_?id|with id|id:)\b/.test(t)) s += 5;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"message_id": "the Gmail message id"}`,
+        `{"message_id": "18c1f2a3b4d5"}`
+      );
+      const messageId =
+        toPlainString(a.message_id ?? a.messageId ?? a.id) || findIdInText(prompt);
+      return { message_id: messageId, format: "full" };
+    },
+    format: (data) => formatEmailDetail(deepFind(data, ["message", "data"]) ?? data),
+  },
+
+  list_threads: {
+    tool: "GMAIL_LIST_THREADS",
+    score: (t) => {
+      let s = 0;
+      if (/\bthreads?\b/.test(t)) s += 7;
+      if (/\b(list|show|read|recent)\b/.test(t)) s += 1;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"max_results": 5}`, `{"max_results": 5}`);
+      return { max_results: toInt(a.max_results ?? a.maxResults, 5, 1, 25) };
+    },
+    format: (data) => {
+      const threads = pickArray(data, (x) => !!(x?.threadId || x?.id || x?.messages));
+      return formatThreadList(threads || []);
+    },
+  },
+
+  list_drafts: {
+    tool: "GMAIL_LIST_DRAFTS",
+    score: (t) => (/\bdrafts?\b/.test(t) && /\b(list|show|read|my|check|see|view)\b/.test(t) ? 4 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"max_results": 5}`, `{"max_results": 5}`);
+      return { max_results: toInt(a.max_results ?? a.maxResults, 5, 1, 25) };
+    },
+    format: (data) => {
+      const drafts = pickArray(data, (x) => !!(x?.message || x?.draftId || x?.id));
+      return formatDraftList(drafts || []);
+    },
+  },
+
+  list_labels: {
+    tool: "GMAIL_LIST_LABELS",
+    score: (t) => (/\blabels?\b/.test(t) && /\b(list|show|my|all|get|what)\b/.test(t) ? 4 : 0),
+    async build() {
+      return {};
+    },
+    format: (data) => {
+      const labels = pickArray(data, (x) => !!(x?.name && (x?.id || x?.type)));
+      return formatLabelList(labels || []);
+    },
+  },
+
+  profile: {
+    tool: "GMAIL_GET_PROFILE",
+    score: (t) => (/\b(profile|who am i|my account)\b/.test(t) ? 3 : 0),
+    async build() {
+      return {};
+    },
+    format: (data) => formatProfile(data),
+  },
+
+  contacts: {
+    tool: "GMAIL_GET_CONTACTS",
+    score: (t) => (/\bcontacts?\b/.test(t) ? 3 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"max_results": 10}`, `{"max_results": 10}`);
+      return { max_results: toInt(a.max_results ?? a.maxResults, 10, 1, 50) };
+    },
+    format: (data) => {
+      const people = pickArray(data, (x) => !!(x?.names || x?.emailAddresses || x?.email));
+      return formatContacts(people || []);
+    },
+  },
+
+  attachment: {
+    tool: "GMAIL_GET_ATTACHMENT",
+    score: (t) => (/\battachment\b/.test(t) ? 4 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"message_id": "Gmail message id", "attachment_id": "attachment id"}`,
+        `{"message_id": "18c1", "attachment_id": "ANGjdJ"}`
+      );
+      return {
+        message_id: toPlainString(a.message_id ?? a.messageId) || findIdInText(prompt),
+        attachment_id: toPlainString(a.attachment_id ?? a.attachmentId),
+      };
+    },
+    format: (data) => {
+      const name = firstString(deepFind(data, ["filename", "name"])) || "attachment";
+      const url = firstString(deepFind(data, ["download_url", "downloadUrl", "s3url", "url"]));
+      return `📎 *${name}*${url ? `\n${url}` : "\n_Attachment fetched._"}`;
+    },
+  },
+
+  /* ---------------- write ---------------- */
+
+  send: {
+    tool: "GMAIL_SEND_EMAIL",
+    score: (t) => {
+      let s = 0;
+      if (/\bsend\b/.test(t)) s += 5;
+      if (/\b(email|mail|message)\b/.test(t)) s += 2;
+      if (/\bto\b/.test(t)) s += 1;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"recipient_email": "to address", "subject": "subject line", "body": "full plain-text body", "cc": "", "bcc": ""}`,
+        `{"recipient_email":"a@b.com","subject":"Hi","body":"Hello","cc":"","bcc":""}`
+      );
+      const fb = fallbackEmailParts(prompt);
+      const args = {
+        recipient_email:
+          toEmail(a.recipient_email ?? a.to ?? a.recipient) || fb.recipient_email,
+        subject: toPlainString(a.subject) || fb.subject || "(no subject)",
+        // CRITICAL: body must be a plain string, never an object.
+        body: toPlainString(a.body ?? a.message ?? a.content) || fb.body,
+        is_html: false,
+      };
+      const cc = toEmail(a.cc);
+      const bcc = toEmail(a.bcc);
+      if (cc) args.cc = [cc];
+      if (bcc) args.bcc = [bcc];
+      return args;
+    },
+    format: (data, args) => {
+      const id = firstString(deepFind(data, ["id", "messageId", "message_id"]));
+      return `✅ *Email sent*\n\n_To:_ ${args.recipient_email}\n_Subject:_ ${args.subject}${id ? `\n_ID:_ ${id}` : ""}`;
+    },
+  },
+
+  reply: {
+    tool: "GMAIL_REPLY_TO_THREAD",
+    score: (t) => (/\b(reply|respond|answer)\b/.test(t) && /\b(e-?mails?|mails?|thread|message)\b/.test(t) ? 9 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"thread_id": "Gmail thread id", "body": "reply text"}`,
+        `{"thread_id":"18c1","body":"Thanks!"}`
+      );
+      const fb = fallbackEmailParts(prompt);
+      return {
+        message_thread_id: toPlainString(a.thread_id ?? a.threadId ?? a.message_thread_id) || findIdInText(prompt),
+        message_body: toPlainString(a.body ?? a.message ?? a.content) || fb.body,
+      };
+    },
+    format: () => "✅ *Reply sent*",
+  },
+
+  forward: {
+    tool: "GMAIL_FORWARD_MESSAGE",
+    score: (t) => (/\bforward\b/.test(t) ? 5 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"message_id": "Gmail message id", "recipient_email": "to address", "body": ""}`,
+        `{"message_id":"18c1","recipient_email":"a@b.com","body":""}`
+      );
+      return {
+        message_id: toPlainString(a.message_id ?? a.messageId) || findIdInText(prompt),
+        recipient_email: toEmail(a.recipient_email ?? a.to),
+        body: toPlainString(a.body) || "",
+      };
+    },
+    format: (data, args) => `✅ *Forwarded*\n\n_To:_ ${args.recipient_email}`,
+  },
+
+  draft: {
+    tool: "GMAIL_CREATE_EMAIL_DRAFT",
+    score: (t) =>
+      /\b(drafts?|compose)\b/.test(t) &&
+      !/\b(send|delete|list|show|update|edit|change|modify|discard)\b/.test(t)
+        ? 5
+        : 0,
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"recipient_email": "to address", "subject": "subject", "body": "plain body"}`,
+        `{"recipient_email":"a@b.com","subject":"Hi","body":"Hello"}`
+      );
+      const fb = fallbackEmailParts(prompt);
+      return {
+        recipient_email: toEmail(a.recipient_email ?? a.to) || fb.recipient_email,
+        subject: toPlainString(a.subject) || fb.subject || "(no subject)",
+        body: toPlainString(a.body ?? a.message ?? a.content) || fb.body,
+      };
+    },
+    format: (data, args) =>
+      `📝 *Draft saved*\n\n_To:_ ${args.recipient_email}\n_Subject:_ ${args.subject}\n\nSay _"send it"_ when you want it delivered.`,
+  },
+
+  send_draft: {
+    tool: "GMAIL_SEND_DRAFT",
+    score: (t) => (/\bsend\b/.test(t) && /\bdraft\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"draft_id": "Gmail draft id"}`, `{"draft_id":"r-123"}`);
+      return { draft_id: toPlainString(a.draft_id ?? a.draftId ?? a.id) || findIdInText(prompt) };
+    },
+    format: () => "✅ *Draft sent*",
+  },
+
+  update_draft: {
+    tool: "GMAIL_UPDATE_DRAFT",
+    score: (t) => (/\b(update|edit|change|modify)\b/.test(t) && /\bdrafts?\b/.test(t) ? 7 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"draft_id": "Gmail draft id", "body": "new plain body"}`,
+        `{"draft_id":"r-123","body":"New text"}`
+      );
+      const fb = fallbackEmailParts(prompt);
+      return {
+        draft_id: toPlainString(a.draft_id ?? a.draftId) || findIdInText(prompt),
+        body: toPlainString(a.body ?? a.message) || fb.body,
+      };
+    },
+    format: () => "📝 *Draft updated*",
+  },
+
+  delete_draft: {
+    tool: "GMAIL_DELETE_DRAFT",
+    score: (t) => (/\b(delete|remove|discard)\b/.test(t) && /\bdraft\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"draft_id": "Gmail draft id"}`, `{"draft_id":"r-123"}`);
+      return { draft_id: toPlainString(a.draft_id ?? a.draftId) || findIdInText(prompt) };
+    },
+    format: () => "🗑️ *Draft deleted*",
+  },
+
+  mark_read: {
+    tool: "GMAIL_BATCH_MODIFY_MESSAGES",
+    score: (t) => (/\bmark\b.*\b(read|seen)\b/.test(t) && !/\bunread\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"message_id": "Gmail message id"}`, `{"message_id":"18c1"}`);
+      const id = toPlainString(a.message_id ?? a.messageId) || findIdInText(prompt);
+      return { message_ids: [id].filter(Boolean), remove_label_ids: ["UNREAD"] };
+    },
+    format: () => "✅ *Marked as read*",
+  },
+
+  mark_unread: {
+    tool: "GMAIL_BATCH_MODIFY_MESSAGES",
+    score: (t) => (/\bmark\b.*\bunread\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"message_id": "Gmail message id"}`, `{"message_id":"18c1"}`);
+      const id = toPlainString(a.message_id ?? a.messageId) || findIdInText(prompt);
+      return { message_ids: [id].filter(Boolean), add_label_ids: ["UNREAD"] };
+    },
+    format: () => "✅ *Marked as unread*",
+  },
+
+  add_label: {
+    tool: "GMAIL_ADD_LABEL_TO_EMAIL",
+    score: (t) => (/\b(add|apply|put)\b.*\blabel\b/.test(t) ? 5 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"message_id": "Gmail message id", "label_id": "label name or id"}`,
+        `{"message_id":"18c1","label_id":"INBOX"}`
+      );
+      return {
+        message_id: toPlainString(a.message_id ?? a.messageId) || findIdInText(prompt),
+        label_id: toPlainString(a.label_id ?? a.labelId ?? a.label),
+      };
+    },
+    format: (data, args) => `🏷️ *Label added*\n\n_Label:_ ${args.label_id}`,
+  },
+
+  create_label: {
+    tool: "GMAIL_CREATE_LABEL",
+    score: (t) => (/\b(create|make|add|new)\b.*\blabel\b/.test(t) ? 5 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"label_name": "new label name"}`, `{"label_name":"Receipts"}`);
+      const quoted = String(prompt).match(/["']([^"']+)["']/);
+      return { label_name: toPlainString(a.label_name ?? a.name) || (quoted ? quoted[1] : "") };
+    },
+    format: (data, args) => `🏷️ *Label created*\n\n_Name:_ ${args.label_name}`,
+  },
+
+  delete_label: {
+    tool: "GMAIL_DELETE_LABEL",
+    score: (t) => (/\b(delete|remove)\b.*\blabels?\b/.test(t) ? 8 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"label_id": "label id or name"}`, `{"label_id":"Label_12"}`);
+      return { label_id: toPlainString(a.label_id ?? a.labelId ?? a.label) };
+    },
+    format: () => "🗑️ *Label deleted*",
+  },
+
+  trash: {
+    tool: "GMAIL_MOVE_TO_TRASH",
+    score: (t) => (/\btrash\b/.test(t) && !/\buntrash|restore\b/.test(t) ? 5 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"message_id": "Gmail message id"}`, `{"message_id":"18c1"}`);
+      return { message_id: toPlainString(a.message_id ?? a.messageId) || findIdInText(prompt) };
+    },
+    format: () => "🗑️ *Moved to trash*\n\n_Say \"untrash it\" to restore._",
+  },
+
+  untrash: {
+    tool: "GMAIL_UNTRASH_MESSAGE",
+    score: (t) => (/\b(untrash|restore)\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"message_id": "Gmail message id"}`, `{"message_id":"18c1"}`);
+      return { message_id: toPlainString(a.message_id ?? a.messageId) || findIdInText(prompt) };
+    },
+    format: () => "✅ *Restored from trash*",
+  },
+
+  batch_delete: {
+    tool: "GMAIL_BATCH_DELETE_MESSAGES",
+    score: (t) =>
+      /\b(delete|remove)\b/.test(t) && /\b(all|these|them|multiple|several)\b/.test(t) ? 9 : 0,
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"message_ids": "comma-separated Gmail message ids"}`,
+        `{"message_ids":"18c1,18c2"}`
+      );
+      const ids = toList(a.message_ids ?? a.messageIds ?? a.ids);
+      if (!ids.length) {
+        const found = findAllIdsInText(prompt);
+        return { message_ids: found };
+      }
+      return { message_ids: ids };
+    },
+    format: (data, args) => `🗑️ *Deleted ${args.message_ids.length} message(s)*`,
+  },
+
+  delete: {
+    tool: "GMAIL_DELETE_MESSAGE",
+    score: (t) => {
+      // Labels and drafts have their own dedicated tools.
+      if (/\blabels?\b|\bdrafts?\b/.test(t)) return 0;
+      let s = 0;
+      if (/\b(delete|remove|bin)\b/.test(t)) s += 5;
+      if (/\b(e-?mails?|mails?|messages?)\b/.test(t)) s += 1;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"message_id": "Gmail message id"}`, `{"message_id":"18c1"}`);
+      return {
+        message_id: toPlainString(a.message_id ?? a.messageId ?? a.id) || findIdInText(prompt),
+        user_id: "me",
+      };
+    },
+    format: (data, args) => `🗑️ *Email deleted*\n\n_ID:_ ${args.message_id}`,
+  },
+};
+
+/** Extract a long hex/base64-ish id from free text. */
+function findIdInText(text) {
+  const s = String(text || "");
+  const hex = s.match(/\b([0-9a-f]{12,32})\b/i);
+  if (hex) return hex[1];
+  const labelled = s.match(/\b(?:id|message|thread|draft)\s*[:#]?\s*([A-Za-z0-9_-]{6,})/i);
+  if (labelled) return labelled[1];
+  return "";
+}
+
+function findAllIdsInText(text) {
+  const s = String(text || "");
+  const ids = s.match(/\b[0-9a-f]{12,32}\b/gi);
+  return ids ? [...new Set(ids)] : [];
+}
+
+/* ================================================================== *
+ * 9. GitHub action registry
+ * ================================================================== */
+
+const GITHUB = {
+  /* ---------------- repos ---------------- */
+
+  list_repos: {
+    tool: "GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER",
+    score: (t) => {
+      let s = 0;
+      if (/\b(repos?|repositories|projects?)\b/.test(t)) s += 4;
+      if (/\b(list|show|my|all|see|view)\b/.test(t)) s += 1;
+      if (/\bcreate|new\b/.test(t)) s -= 6;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"per_page": 5}`, `{"per_page": 5}`);
+      return { per_page: toInt(a.per_page ?? a.perPage, 5, 1, 30), page: 1 };
+    },
+    format: (data) => {
+      const repos = pickArray(data, (r) => !!(r?.full_name || (r?.name && r?.html_url)));
+      return formatRepoList(repos || []);
+    },
+  },
+
+  get_repo: {
+    tool: "GITHUB_GET_A_REPOSITORY",
+    score: (t) => (/\b(repo|repository)\b/.test(t) && /\b(info|details|about|describe|get|show)\b/.test(t) ? 4 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"owner": "repo owner", "repo": "repo name"}`, `{"owner":"octocat","repo":"Hello-World"}`);
+      return parseRepoRef(prompt, a);
+    },
+    format: (data) => {
+      const repo = deepFind(data, ["full_name", "repository"]) ?? data;
+      const name = firstString(repo?.full_name, repo?.name) || "repo";
+      const desc = shorten(firstString(repo?.description), 200);
+      const lines = [`📦 *${name}*`];
+      if (desc) lines.push(desc);
+      if (repo?.language) lines.push(`_Language:_ ${repo.language}`);
+      if (repo?.stargazers_count !== undefined) lines.push(`_Stars:_ ⭐ ${repo.stargazers_count}`);
+      if (repo?.forks_count !== undefined) lines.push(`_Forks:_ ${repo.forks_count}`);
+      if (repo?.open_issues_count !== undefined) lines.push(`_Open issues:_ ${repo.open_issues_count}`);
+      if (repo?.default_branch) lines.push(`_Default branch:_ ${repo.default_branch}`);
+      if (repo?.html_url) lines.push(repo.html_url);
+      return lines.join("\n");
+    },
+  },
+
+  create_repo: {
+    tool: "GITHUB_CREATE_A_REPOSITORY_FOR_THE_AUTHENTICATED_USER",
+    score: (t) => (/\b(create|make|new)\b/.test(t) && /\b(repo|repository)\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"name": "repo name", "description": "short description", "private": true|false}`,
+        `{"name":"my-app","description":"Demo","private":false}`
+      );
+      const quoted = String(prompt).match(/["']([^"']+)["']/);
+      return {
+        name: toPlainString(a.name) || (quoted ? quoted[1] : ""),
+        description: toPlainString(a.description),
+        private: toBool(a.private, false),
+      };
+    },
+    format: (data, args) => `✅ *Repository created*\n\n*${args.name}*${data?.html_url ? `\n${data.html_url}` : ""}`,
+  },
+
+  search_repos: {
+    tool: "GITHUB_SEARCH_REPOSITORIES",
+    score: (t) => (/\bsearch\b/.test(t) && /\b(repos?|repositories)\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"query": "search terms", "per_page": 5}`,
+        `{"query":"whatsapp bot","per_page":5}`
+      );
+      return {
+        query: toPlainString(a.query ?? a.q) || toPlainString(prompt),
+        per_page: toInt(a.per_page ?? a.perPage, 5, 1, 30),
+      };
+    },
+    format: (data) => {
+      const repos = pickArray(data, (r) => !!(r?.full_name || (r?.name && r?.html_url)));
+      return formatRepoList(repos || []);
+    },
+  },
+
+  star_repo: {
+    tool: "GITHUB_STAR_A_REPOSITORY_FOR_THE_AUTHENTICATED_USER",
+    score: (t) => (/\b(star|save|bookmark)\b/.test(t) && !/\bunstar|remove\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"owner": "repo owner", "repo": "repo name"}`, `{"owner":"octocat","repo":"Hello-World"}`);
+      return parseRepoRef(prompt, a);
+    },
+    format: (data, args) => `⭐ *Starred*\n\n${args.owner}/${args.repo}`,
+  },
+
+  unstar_repo: {
+    tool: "GITHUB_UNSTAR_REPOSITORY",
+    score: (t) => (/\b(unstar|remove star)\b/.test(t) ? 7 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"owner": "repo owner", "repo": "repo name"}`, `{"owner":"octocat","repo":"Hello-World"}`);
+      return parseRepoRef(prompt, a);
+    },
+    format: (data, args) => `✅ *Unstarred*\n\n${args.owner}/${args.repo}`,
+  },
+
+  stargazers: {
+    tool: "GITHUB_LIST_STARGAZERS",
+    score: (t) => (/\bstargazers?\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "per_page": 10}`,
+        `{"owner":"octocat","repo":"Hello-World","per_page":10}`
+      );
+      return { ...parseRepoRef(prompt, a), per_page: toInt(a.per_page ?? a.perPage, 10, 1, 30) };
+    },
+    format: (data) => {
+      const users = pickArray(data, (u) => !!(u?.login || u?.html_url));
+      return formatUserList(users || [], "stargazers");
+    },
+  },
+
+  /* ---------------- issues ---------------- */
+
+  list_issues: {
+    tool: "GITHUB_LIST_REPOSITORY_ISSUES",
+    score: (t) => {
+      let s = 0;
+      if (/\b(issues?|bugs?|tickets?)\b/.test(t)) s += 4;
+      if (/\b(list|show|open|see|view|all|my)\b/.test(t)) s += 2;
+      if (/\bcreate|new|file|raise|open a new\b/.test(t)) s -= 6;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "state": "open|closed|all", "per_page": 5}`,
+        `{"owner":"octocat","repo":"Hello-World","state":"open","per_page":5}`
+      );
+      const { owner, repo } = parseRepoRef(prompt, a);
+      const state = ["open", "closed", "all"].includes(toPlainString(a.state).toLowerCase())
+        ? toPlainString(a.state).toLowerCase()
+        : "open";
+      return { owner, repo, state, per_page: toInt(a.per_page ?? a.perPage, 5, 1, 30) };
+    },
+    format: (data) => {
+      const issues = pickArray(data, (it) => !!(it?.title && (it?.number !== undefined || it?.html_url)));
+      return formatIssueList(issues || []);
+    },
+  },
+
+  get_issue: {
+    tool: "GITHUB_GET_AN_ISSUE",
+    score: (t) => {
+      if (!/\b(issue|bug|ticket)\b/.test(t)) return 0;
+      // Write verbs belong to their own actions.
+      if (/\b(update|edit|change|rename|modify|close|resolve|fix|comment|create|open|file|raise|add|new)\b/.test(t)) return 0;
+      return /(#\d+|\bnumber\b|\bdetails?\b|\binfo\b|\bread\b)/.test(t) ? 10 : 0;
+    },
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "issue_number": 12}`,
+        `{"owner":"octocat","repo":"Hello-World","issue_number":12}`
+      );
+      const num = toInt(a.issue_number ?? a.issueNumber ?? a.number, 0, 0, 1e9);
+      const found = String(prompt).match(/#(\d+)/);
+      return { ...parseRepoRef(prompt, a), issue_number: num || (found ? Number(found[1]) : 0) };
+    },
+    format: (data) => {
+      const it = deepFind(data, ["title", "issue"]) ?? data;
+      return formatIssueList([it]);
+    },
+  },
+
+  create_issue: {
+    tool: "GITHUB_CREATE_AN_ISSUE",
+    score: (t) => {
+      let s = 0;
+      if (/\b(create|open|file|raise|add|new|log)\b/.test(t) && /\b(issue|bug|ticket)\b/.test(t)) s += 7;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "title": "issue title", "body": "issue body"}`,
+        `{"owner":"octocat","repo":"Hello-World","title":"Bug: crash","body":"Steps to reproduce"}`
+      );
+      const titleQuoted = String(prompt).match(/\btitled\s*["']([^"']+)["']/i) ||
+        String(prompt).match(/\btitle[d]?\s*[:=]\s*["']?([^"'\n]+)/i);
+      const bodyQuoted = String(prompt).match(/\bsaying\s*["']([^"']+)["']/i);
+      return {
+        ...parseRepoRef(prompt, a),
+        title: toPlainString(a.title) || (titleQuoted ? titleQuoted[1].trim() : ""),
+        body: toPlainString(a.body) || (bodyQuoted ? bodyQuoted[1].trim() : ""),
+      };
+    },
+    format: (data, args) => {
+      const issue = deepFind(data, ["html_url", "number"]) ? data : data;
+      const url = firstString(deepFind(issue, ["html_url"]));
+      const number = deepFind(issue, ["number"]);
+      return `✅ *Issue created*\n\n*${number ? `#${number} ` : ""}${args.title}*\n_Repo:_ ${args.owner}/${args.repo}${url ? `\n${url}` : ""}`;
+    },
+  },
+
+  update_issue: {
+    tool: "GITHUB_UPDATE_AN_ISSUE",
+    score: (t) => {
+      let s = 0;
+      if (/\b(update|edit|change|rename|modify)\b/.test(t) && /\b(issue|bug|ticket)\b/.test(t)) s += 12;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "issue_number": 12, "title": "new title", "body": "new body", "state": "open|closed"}`,
+        `{"owner":"o","repo":"r","issue_number":12,"title":"New title","body":"","state":""}`
+      );
+      const num = toInt(a.issue_number ?? a.issueNumber ?? a.number, 0, 0, 1e9);
+      const found = String(prompt).match(/#(\d+)/);
+      const state = ["open", "closed"].includes(toPlainString(a.state).toLowerCase())
+        ? toPlainString(a.state).toLowerCase()
+        : "";
+      return {
+        ...parseRepoRef(prompt, a),
+        issue_number: num || (found ? Number(found[1]) : 0),
+        title: toPlainString(a.title),
+        body: toPlainString(a.body),
+        state,
+      };
+    },
+    format: (data, args) => `✅ *Issue #${args.issue_number} updated*`,
+  },
+
+  close_issue: {
+    tool: "GITHUB_CLOSE_ISSUE",
+    score: (t) => (/\b(close|resolve|fix)\b/.test(t) && /\b(issue|bug|ticket)\b/.test(t) ? 12 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "issue_number": 12}`,
+        `{"owner":"o","repo":"r","issue_number":12}`
+      );
+      const num = toInt(a.issue_number ?? a.issueNumber ?? a.number, 0, 0, 1e9);
+      const found = String(prompt).match(/#(\d+)/);
+      return { ...parseRepoRef(prompt, a), issue_number: num || (found ? Number(found[1]) : 0) };
+    },
+    format: (data, args) => `✅ *Issue #${args.issue_number} closed*`,
+  },
+
+  comment_issue: {
+    tool: "GITHUB_CREATE_AN_ISSUE_COMMENT",
+    score: (t) => (/\bcomment\b/.test(t) && /\b(issue|bug|ticket|pr|pull)\b/.test(t) ? 12 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "issue_number": 12, "body": "comment text"}`,
+        `{"owner":"o","repo":"r","issue_number":12,"body":"Thanks!"}`
+      );
+      const num = toInt(a.issue_number ?? a.issueNumber ?? a.number, 0, 0, 1e9);
+      const found = String(prompt).match(/#(\d+)/);
+      const bodyQuoted = String(prompt).match(/\bsaying\s*["']([^"']+)["']/i);
+      return {
+        ...parseRepoRef(prompt, a),
+        issue_number: num || (found ? Number(found[1]) : 0),
+        body: toPlainString(a.body) || (bodyQuoted ? bodyQuoted[1].trim() : ""),
+      };
+    },
+    format: (data, args) => `💬 *Comment added to #${args.issue_number}*`,
+  },
+
+  /* ---------------- pull requests ---------------- */
+
+  list_prs: {
+    tool: "GITHUB_LIST_PULL_REQUESTS",
+    score: (t) => {
+      let s = 0;
+      if (/\b(pull requests?|prs?)\b/.test(t)) s += 5;
+      if (/\b(list|show|open|see|view|all|my)\b/.test(t)) s += 2;
+      if (/\bcreate|new|open a|merge\b/.test(t)) s -= 5;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "state": "open|closed|all", "per_page": 5}`,
+        `{"owner":"o","repo":"r","state":"open","per_page":5}`
+      );
+      const state = ["open", "closed", "all"].includes(toPlainString(a.state).toLowerCase())
+        ? toPlainString(a.state).toLowerCase()
+        : "open";
+      return { ...parseRepoRef(prompt, a), state, per_page: toInt(a.per_page ?? a.perPage, 5, 1, 30) };
+    },
+    format: (data) => {
+      const prs = pickArray(data, (p) => !!(p?.title && (p?.number !== undefined || p?.html_url)));
+      return formatPrList(prs || []);
+    },
+  },
+
+  get_pr: {
+    tool: "GITHUB_GET_A_PULL_REQUEST",
+    score: (t) => {
+      if (!/\b(pull request|pr)\b/.test(t)) return 0;
+      if (/\b(update|edit|change|rename|merge|create|open|make|new|raise)\b/.test(t)) return 0;
+      return /(#\d+|\bdetails?\b|\binfo\b|\bread\b|\bshow\b)/.test(t) ? 10 : 0;
+    },
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "pull_number": 5}`,
+        `{"owner":"o","repo":"r","pull_number":5}`
+      );
+      const num = toInt(a.pull_number ?? a.pullNumber ?? a.number, 0, 0, 1e9);
+      const found = String(prompt).match(/#(\d+)/);
+      return { ...parseRepoRef(prompt, a), pull_number: num || (found ? Number(found[1]) : 0) };
+    },
+    format: (data) => {
+      const pr = deepFind(data, ["title", "pull_request"]) ?? data;
+      return formatPrList([pr]);
+    },
+  },
+
+  create_pr: {
+    tool: "GITHUB_CREATE_A_PULL_REQUEST",
+    score: (t) => (/\b(create|open|make|new|raise)\b/.test(t) && /\b(pull request|pr)\b/.test(t) ? 7 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "title": "pr title", "head": "source branch", "base": "target branch", "body": "pr body"}`,
+        `{"owner":"o","repo":"r","title":"Fix bug","head":"feature","base":"main","body":""}`
+      );
+      return {
+        ...parseRepoRef(prompt, a),
+        title: toPlainString(a.title),
+        head: toPlainString(a.head),
+        base: toPlainString(a.base) || "main",
+        body: toPlainString(a.body),
+      };
+    },
+    format: (data, args) => {
+      const url = firstString(deepFind(data, ["html_url"]));
+      const number = deepFind(data, ["number"]);
+      return `✅ *Pull request created*\n\n*${number ? `#${number} ` : ""}${args.title}*\n_${args.head} → ${args.base}_${url ? `\n${url}` : ""}`;
+    },
+  },
+
+  update_pr: {
+    tool: "GITHUB_UPDATE_A_PULL_REQUEST",
+    score: (t) => (/\b(update|edit|change|rename)\b/.test(t) && /\b(pull request|pr)\b/.test(t) ? 12 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "pull_number": 5, "title": "new title", "body": "new body", "state": "open|closed"}`,
+        `{"owner":"o","repo":"r","pull_number":5,"title":"New","body":"","state":""}`
+      );
+      const num = toInt(a.pull_number ?? a.pullNumber ?? a.number, 0, 0, 1e9);
+      const found = String(prompt).match(/#(\d+)/);
+      return {
+        ...parseRepoRef(prompt, a),
+        pull_number: num || (found ? Number(found[1]) : 0),
+        title: toPlainString(a.title),
+        body: toPlainString(a.body),
+        state: ["open", "closed"].includes(toPlainString(a.state).toLowerCase())
+          ? toPlainString(a.state).toLowerCase()
+          : "",
+      };
+    },
+    format: (data, args) => `✅ *Pull request #${args.pull_number} updated*`,
+  },
+
+  merge_pr: {
+    tool: "GITHUB_MERGE_A_PULL_REQUEST",
+    score: (t) => (/\bmerge\b/.test(t) && /\b(pull request|pr)\b/.test(t) ? 12 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "pull_number": 5, "merge_method": "merge|squash|rebase"}`,
+        `{"owner":"o","repo":"r","pull_number":5,"merge_method":"squash"}`
+      );
+      const num = toInt(a.pull_number ?? a.pullNumber ?? a.number, 0, 0, 1e9);
+      const found = String(prompt).match(/#(\d+)/);
+      const method = ["merge", "squash", "rebase"].includes(toPlainString(a.merge_method).toLowerCase())
+        ? toPlainString(a.merge_method).toLowerCase()
+        : "merge";
+      return { ...parseRepoRef(prompt, a), pull_number: num || (found ? Number(found[1]) : 0), merge_method: method };
+    },
+    format: (data, args) => `✅ *Pull request #${args.pull_number} merged* _(${args.merge_method})_`,
+  },
+
+  /* ---------------- files, branches, commits ---------------- */
+
+  read_file: {
+    tool: "GITHUB_GET_REPOSITORY_CONTENT",
+    score: (t) => {
+      let s = 0;
+      if (/\b(read|show|open|view|get|display|contents? of)\b/.test(t) && /\b(file|readme|code|source|contents?)\b/.test(t)) s += 5;
+      if (/\.(md|js|ts|json|py|txt|yml|yaml|html|css|java|c|cpp|go|rs)\b/i.test(t)) s += 3;
+      return s;
+    },
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "path": "file path, e.g. README.md"}`,
+        `{"owner":"o","repo":"r","path":"README.md"}`
+      );
+      let path = toPlainString(a.path);
+      if (!path) {
+        const m = String(prompt).match(/\b([A-Za-z0-9_./-]+\.(?:md|js|ts|json|py|txt|yml|yaml|html|css|java|c|cpp|go|rs))\b/i);
+        if (m) path = m[1];
+      }
+      return { ...parseRepoRef(prompt, a), path: path || "" };
+    },
+    format: (data, args) =>
+      formatFileContent(data) || `📄 *${args.path || "content"}*\n\n_No readable content returned._`,
+  },
+
+  write_file: {
+    tool: "GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS",
+    score: (t) =>
+      /\b(write|update|create|save)\b/.test(t) && /\b(files?|contents?)\b/.test(t) ? 8 : 0,
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "path": "file path", "message": "commit message", "content": "file content", "branch": ""}`,
+        `{"owner":"o","repo":"r","path":"notes.md","message":"Add notes","content":"hello","branch":""}`
+      );
+      return {
+        ...parseRepoRef(prompt, a),
+        path: toPlainString(a.path),
+        message: toPlainString(a.message) || "Update from WhatsApp",
+        content: toPlainString(a.content),
+        branch: toPlainString(a.branch),
+      };
+    },
+    format: (data, args) => `✅ *File saved*\n\n_${args.path}_${args.branch ? ` on ${args.branch}` : ""}`,
+  },
+
+  list_branches: {
+    tool: "GITHUB_LIST_BRANCHES",
+    score: (t) => (/\bbranch(?:es)?\b/.test(t) && !/\b(create|new|make)\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "per_page": 10}`,
+        `{"owner":"o","repo":"r","per_page":10}`
+      );
+      return { ...parseRepoRef(prompt, a), per_page: toInt(a.per_page ?? a.perPage, 10, 1, 30) };
+    },
+    format: (data) => {
+      const branches = pickArray(data, (b) => typeof b?.name === "string");
+      return formatBranchList(branches || []);
+    },
+  },
+
+  get_branch: {
+    tool: "GITHUB_GET_A_BRANCH",
+    score: (t) => (/\bbranch(?:es)?\b/.test(t) && /\b(info|details|show|get|about)\b/.test(t) && !/\b(create|new|make)\b/.test(t) ? 7 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "branch": "branch name"}`,
+        `{"owner":"o","repo":"r","branch":"main"}`
+      );
+      const quoted = String(prompt).match(/\bbranch\s*["']?([A-Za-z0-9._/-]+)/i);
+      return { ...parseRepoRef(prompt, a), branch: toPlainString(a.branch) || (quoted ? quoted[1] : "main") };
+    },
+    format: (data, args) => {
+      const sha = firstString(deepFind(data, ["sha"]));
+      return `🌿 *${args.branch}*\n${sha ? `_SHA:_ ${sha}` : ""}`.trim();
+    },
+  },
+
+  create_branch: {
+    tool: "GITHUB_CREATE_BRANCH",
+    score: (t) => (/\b(create|make|new)\b/.test(t) && /\bbranch(?:es)?\b/.test(t) ? 9 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "branch": "new branch name", "from_branch": "source branch"}`,
+        `{"owner":"o","repo":"r","branch":"feature","from_branch":"main"}`
+      );
+      return {
+        ...parseRepoRef(prompt, a),
+        branch: toPlainString(a.branch),
+        from_branch: toPlainString(a.from_branch ?? a.fromBranch) || "main",
+      };
+    },
+    format: (data, args) => `🌿 *Branch created*\n\n_${args.branch}_ from _${args.from_branch}_`,
+  },
+
+  list_commits: {
+    tool: "GITHUB_LIST_COMMITS",
+    score: (t) => (/\bcommits?\b/.test(t) ? 5 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "per_page": 10}`,
+        `{"owner":"o","repo":"r","per_page":10}`
+      );
+      return { ...parseRepoRef(prompt, a), per_page: toInt(a.per_page ?? a.perPage, 10, 1, 30) };
+    },
+    format: (data) => {
+      const commits = pickArray(data, (c) => !!(c?.sha || c?.commit));
+      return formatCommitList(commits || []);
+    },
+  },
+
+  create_commit: {
+    tool: "GITHUB_CREATE_A_COMMIT",
+    score: (t) => (/\b(create|make|commit)\b/.test(t) && /\bcommit\b/.test(t) && /\b(message|file)\b/.test(t) ? 6 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"owner": "repo owner", "repo": "repo name", "message": "commit message", "content": "file content", "path": "file path", "branch": "branch"}`,
+        `{"owner":"o","repo":"r","message":"Update","content":"hi","path":"a.txt","branch":"main"}`
+      );
+      return {
+        ...parseRepoRef(prompt, a),
+        message: toPlainString(a.message) || "Update from WhatsApp",
+        content: toPlainString(a.content),
+        path: toPlainString(a.path),
+        branch: toPlainString(a.branch) || "main",
+      };
+    },
+    format: (data) => {
+      const sha = firstString(deepFind(data, ["sha"])).slice(0, 7);
+      return `✅ *Commit created*${sha ? `\n_${sha}_` : ""}`;
+    },
+  },
+
+  /* ---------------- users, gists ---------------- */
+
+  me: {
+    tool: "GITHUB_GET_THE_AUTHENTICATED_USER",
+    score: (t) => (/\b(who am i|my (github )?(profile|account)|github profile)\b/.test(t) ? 6 : 0),
+    async build() {
+      return {};
+    },
+    format: (data) => {
+      const u = deepFind(data, ["login", "user"]) ?? data;
+      const lines = [`👤 *${firstString(u?.login) || "you"}*`];
+      if (u?.name) lines.push(u.name);
+      if (u?.bio) lines.push(shorten(u.bio, 150));
+      if (u?.public_repos !== undefined) lines.push(`_Repos:_ ${u.public_repos}`);
+      if (u?.followers !== undefined) lines.push(`_Followers:_ ${u.followers}`);
+      if (u?.html_url) lines.push(u.html_url);
+      return lines.join("\n");
+    },
+  },
+
+  get_user: {
+    tool: "GITHUB_GET_A_USER",
+    score: (t) => (/\b(user|profile|who is)\b/.test(t) && /@|[A-Za-z0-9-]{3,}/.test(t) ? 3 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"username": "GitHub username"}`, `{"username":"octocat"}`);
+      const at = String(prompt).match(/@([A-Za-z0-9-]+)/);
+      return { username: toPlainString(a.username ?? a.login) || (at ? at[1] : "") };
+    },
+    format: (data, args) => {
+      const u = deepFind(data, ["login", "user"]) ?? data;
+      const lines = [`👤 *${firstString(u?.login) || args.username}*`];
+      if (u?.name) lines.push(u.name);
+      if (u?.bio) lines.push(shorten(u.bio, 150));
+      if (u?.public_repos !== undefined) lines.push(`_Repos:_ ${u.public_repos}`);
+      if (u?.followers !== undefined) lines.push(`_Followers:_ ${u.followers}`);
+      if (u?.html_url) lines.push(u.html_url);
+      return lines.join("\n");
+    },
+  },
+
+  list_gists: {
+    tool: "GITHUB_LIST_GISTS_FOR_THE_AUTHENTICATED_USER",
+    score: (t) => (/\bgists?\b/.test(t) && !/\b(create|make|new)\b/.test(t) ? 4 : 0),
+    async build(prompt) {
+      const a = await extractArgs(prompt, `{"per_page": 10}`, `{"per_page":10}`);
+      return { per_page: toInt(a.per_page ?? a.perPage, 10, 1, 30) };
+    },
+    format: (data) => {
+      const gists = pickArray(data, (g) => !!(g?.html_url || g?.files));
+      return formatGistList(gists || []);
+    },
+  },
+
+  create_gist: {
+    tool: "GITHUB_CREATE_A_GIST",
+    score: (t) => (/\b(create|make|new)\b/.test(t) && /\bgist\b/.test(t) ? 7 : 0),
+    async build(prompt) {
+      const a = await extractArgs(
+        prompt,
+        `{"description": "gist description", "filename": "file name", "content": "file content"}`,
+        `{"description":"note","filename":"snippet.txt","content":"hello"}`
+      );
+      return {
+        description: toPlainString(a.description),
+        filename: toPlainString(a.filename) || "snippet.txt",
+        content: toPlainString(a.content),
+      };
+    },
+    format: (data) => {
+      const url = firstString(deepFind(data, ["html_url"]));
+      return `✅ *Gist created*${url ? `\n${url}` : ""}`;
+    },
+  },
+};
+
+/**
+ * Some Gmail tools use differently named params than the plain REST wording.
+ * This adapter maps our internal names onto the real Composio names.
+ */
+const ARG_ADAPTERS = {
+  GMAIL_BATCH_MODIFY_MESSAGES: (a) => {
+    const out = { ...a };
+    if (out.message_ids) out.ids = out.message_ids;
+    delete out.message_ids;
+    if (out.add_label_ids) out.add_labelIds = out.add_label_ids;
+    delete out.add_label_ids;
+    if (out.remove_label_ids) out.remove_labelIds = out.remove_label_ids;
+    delete out.remove_label_ids;
+    return out;
+  },
+  GMAIL_ADD_LABEL_TO_EMAIL: (a) => a,
+  GMAIL_BATCH_DELETE_MESSAGES: (a) => {
+    const out = { ...a };
+    if (out.message_ids) out.ids = out.message_ids;
+    delete out.message_ids;
+    return out;
+  },
+  GMAIL_REPLY_TO_THREAD: (a) => a,
+  GITHUB_CREATE_A_GIST: (a) => {
+    // The API expects files as an object keyed by filename.
+    const out = {
+      description: a.description,
+      public: false,
+      files: { [a.filename || "snippet.txt"]: { content: a.content || "" } },
+    };
+    return out;
+  },
+  GITHUB_CREATE_A_PULL_REQUEST: (a) => a,
+};
+
+/* ================================================================== *
+ * 10. Intent detection
+ * ================================================================== */
+
+const MENTIONS_GMAIL =
+  /\b(gmail|e-?mails?|mails?|inbox|drafts?|labels?|contacts?|threads?|attachments?|cc|bcc)\b/i;
+const MENTIONS_GITHUB =
+  /\b(github|repos?|repositories?|issues?|pull\s?requests?|prs?|branch(?:es)?|commits?|gists?|readme|stargazers?|unstars?|stars?|files?)\b/i;
+
+/** True when the text contains an owner/repo pair or a github.com link. */
+function hasRepoRef(text) {
+  return /github\.com\/[A-Za-z0-9_.-]+\//i.test(text) || /\b[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\b/.test(text);
+}
+
+/**
+ * Decide which toolkit + action a prompt maps to.
+ * Returns null when nothing matches (caller falls back to normal chat).
+ */
+export function detectIntent(prompt) {
+  const text = String(prompt || "");
+  const lower = text.toLowerCase();
+
+  const gmailHit = MENTIONS_GMAIL.test(text);
+  const githubHit = MENTIONS_GITHUB.test(text) || hasRepoRef(text);
+
+  // Explicit "github" always wins; otherwise score both toolkits.
+  const preferGithub = /\bgithub\b|\bgit\s?hub\b/.test(lower);
+
+  const candidates = [];
+  if (githubHit || preferGithub) {
+    for (const [action, def] of Object.entries(GITHUB)) {
+      const s = def.score(lower);
+      if (s > 0) candidates.push({ toolkit: "github", action, tool: def.tool, s });
+    }
+  }
+  if (gmailHit) {
+    for (const [action, def] of Object.entries(GMAIL)) {
+      const s = def.score(lower);
+      if (s > 0) candidates.push({ toolkit: "gmail", action, tool: def.tool, s });
+    }
+  }
+
+  if (!candidates.length) return null;
+
+  // Explicit toolkit mention breaks ties.
+  for (const c of candidates) {
+    if (preferGithub && c.toolkit === "github") c.s += 2;
+    if (!preferGithub && gmailHit && !githubHit && c.toolkit === "gmail") c.s += 2;
+  }
+
+  candidates.sort((a, b) => b.s - a.s || a.action.localeCompare(b.action));
+  const best = candidates[0];
+  return { toolkit: best.toolkit, action: best.action, tool: best.tool };
+}
+
+/* ================================================================== *
+ * 11. Tool execution entry point
+ * ================================================================== */
+
+function registryFor(toolkit) {
+  if (toolkit === "gmail") return GMAIL;
+  if (toolkit === "github") return GITHUB;
+  return null;
+}
+
+/** Fallback action when a toolkit was named but no action matched. */
+function defaultAction(toolkit) {
+  return toolkit === "github" ? "list_repos" : "list";
+}
+
+async function executeAction(userId, toolkit, action, prompt) {
+  const registry = registryFor(toolkit);
+  const def = registry?.[action];
+  if (!def) throw new Error(`Unsupported ${toolkit} action: ${action}`);
+
+  const rawArgs = await def.build(prompt);
+  const args = ARG_ADAPTERS[def.tool] ? ARG_ADAPTERS[def.tool](rawArgs) : rawArgs;
+
+  // Hard requirement checks — never call the API with missing required fields.
+  const missing = requiredMissing(toolkit, action, rawArgs);
+  if (missing) {
+    return { tool: def.tool, args: {}, raw: null, text: missing };
+  }
+
+  const data = await runTool(userId, toolkit, def.tool, args);
+  const text = def.format(data, rawArgs);
+
+  return { tool: def.tool, args: rawArgs, raw: data, text };
+}
+
+function requiredMissing(toolkit, action, args) {
+  const need = (v) => !v || (typeof v === "string" && !v.trim());
+
+  if (toolkit === "gmail") {
+    if (["send", "draft"].includes(action) && need(args.recipient_email)) {
+      return "❌ *No recipient found.*\n\nTell me the address, e.g.\n_send an email to boss@company.com about the report_";
+    }
+    if (["delete", "trash", "untrash", "read_message", "attachment"].includes(action) && need(args.message_id)) {
+      return "❌ *Which email?*\n\nGive me the message ID, e.g.\n_delete the email with id 18c1f2a3_";
+    }
+    // mark_read / mark_unread build an id LIST, not a single id.
+    if (["mark_read", "mark_unread"].includes(action) && (!Array.isArray(args.message_ids) || !args.message_ids.length)) {
+      return "❌ *Which email?*\n\nGive me the message ID, e.g.\n_mark the email 18c1f2a3 as read_";
+    }
+    if (action === "batch_delete" && (!Array.isArray(args.message_ids) || !args.message_ids.length)) {
+      return "❌ *Which emails?*\n\nGive me the message IDs, e.g.\n_delete emails 18c1f2a3, 18c2b3c4_";
+    }
+    if (["reply", "forward"].includes(action) && need(args.message_thread_id ?? args.message_id)) {
+      return "❌ *Which email?*\n\nGive me the message or thread ID.";
+    }
+    if (["send_draft", "delete_draft", "update_draft"].includes(action) && need(args.draft_id)) {
+      return "❌ *Which draft?*\n\nGive me the draft ID.";
+    }
+    if (action === "add_label" && need(args.label_id)) {
+      return "❌ *Which label?*\n\nTell me the label name.";
+    }
+    if (action === "create_label" && need(args.label_name)) {
+      return "❌ *Name the label*, e.g.\n_create a label called \"Receipts\"_";
+    }
+    if (action === "delete_label" && need(args.label_id)) {
+      return "❌ *Which label?*\n\nTell me the label name or id.";
+    }
+    if (action === "attachment" && need(args.attachment_id)) {
+      return "❌ *Which attachment?*\n\nGive me the attachment ID.";
+    }
+  }
+
+  if (toolkit === "github") {
+    const repoActions = [
+      "list_issues", "get_issue", "create_issue", "update_issue", "close_issue", "comment_issue",
+      "list_prs", "get_pr", "create_pr", "update_pr", "merge_pr", "read_file", "write_file",
+      "list_branches", "get_branch", "create_branch", "list_commits", "create_commit",
+      "get_repo", "star_repo", "unstar_repo", "stargazers",
+    ];
+    if (repoActions.includes(action) && (need(args.owner) || need(args.repo))) {
+      return "❌ *Which repository?*\n\nUse _owner/repo_, e.g.\n_list issues in octocat/Hello-World_";
+    }
+    if (["get_issue", "update_issue", "close_issue", "comment_issue"].includes(action) && !args.issue_number) {
+      return "❌ *Which issue number?* e.g. _show issue #12 in octocat/Hello-World_";
+    }
+    if (["get_pr", "update_pr", "merge_pr"].includes(action) && !args.pull_number) {
+      return "❌ *Which pull request number?* e.g. _merge PR #5 in octocat/Hello-World_";
+    }
+    if (action === "create_issue" && need(args.title)) {
+      return "❌ *What should the issue say?* e.g.\n_create an issue in octocat/repo titled \"Crash\" saying \"it fails on start\"_";
+    }
+    if (action === "create_pr" && (need(args.title) || need(args.head))) {
+      return "❌ *Need a title and source branch*, e.g.\n_create a PR in octocat/repo from feature into main titled \"Fix\"_";
+    }
+    if (action === "create_branch" && need(args.branch)) {
+      return "❌ *Name the new branch*, e.g.\n_create a branch called feature in octocat/repo_";
+    }
+    if (action === "read_file" && need(args.path)) {
+      return "❌ *Which file?* e.g. _read README.md from octocat/Hello-World_";
+    }
+    if (action === "write_file" && (need(args.path) || need(args.content))) {
+      return "❌ *Need a file path and content.*";
+    }
+    if (action === "get_user" && need(args.username)) {
+      return "❌ *Which GitHub user?* e.g. _who is @octocat on github_";
+    }
+    if (action === "create_repo" && need(args.name)) {
+      return "❌ *Name the repository*, e.g.\n_create a repo called my-app_";
+    }
+  }
+  return null;
+}
+
+/**
+ * Execute the right Composio tool for a prompt, deterministically.
+ * Returns { ok, toolkit, action, tool, args, text, raw }.
+ */
+export async function executeDirectTool(userId, toolkit, prompt) {
+  const intent = detectIntent(prompt);
+  const resolvedToolkit = intent?.toolkit || toolkit;
+  const action = intent?.action || defaultAction(resolvedToolkit);
+
+  try {
+    const result = await executeAction(userId, resolvedToolkit, action, prompt);
+    return { ok: true, toolkit: resolvedToolkit, action, ...result };
+  } catch (err) {
+    console.error("[Composio Execute Error]", err.message);
+    return {
+      ok: false,
+      toolkit: resolvedToolkit,
+      action,
+      tool: intent?.tool || null,
+      args: {},
+      raw: null,
+      text: `❌ *${resolvedToolkit} error*\n\n${err.message}`,
+    };
+  }
+}
+
+/** Every action the orchestrator supports, for docs/tests. */
+export function listActions() {
+  return {
+    gmail: Object.entries(GMAIL).map(([action, d]) => ({ action, tool: d.tool })),
+    github: Object.entries(GITHUB).map(([action, d]) => ({ action, tool: d.tool })),
+  };
+}
+
+/* ================================================================== *
+ * 12. Connection links
+ * ================================================================== */
+
+export async function getConnectLink(userId, toolkit) {
+  try {
+    const authConfigId = AUTH_IDS[toolkit];
+    if (!authConfigId) throw new Error(`No Auth Config ID set for "${toolkit}".`);
+
+    const connectionRequest = await composio.connectedAccounts.link(userId, authConfigId);
+    const url = connectionRequest?.redirectUrl || connectionRequest?.data?.redirectUrl;
+    if (url) return url;
+    throw new Error("No redirect URL returned.");
+  } catch (err) {
+    throw new Error(`Failed to generate link: ${err.message}`);
+  }
+}
+__COMP_EOF__
+
+cat > src/index.js <<'__IDX_EOF__'
+// src/index.js
+// WhatsApp AI assistant — Baileys + Cloudflare Workers AI + Composio.
+// Termux / Node.js v24: ES modules only, no require().
+
+import "dotenv/config";
+import makeWASocket, {
+  useMultiFileAuthState,
+  downloadMediaMessage,
+  DisconnectReason,
+} from "@whiskeysockets/baileys";
+import pino from "pino";
+import sharp from "sharp";
+import fs from "fs";
+import {
+  textReply,
+  visionReply,
+  generateImage,
+  editImage,
+  formatForWhatsApp,
+  extractReminder,
+  simpleRouter,
+} from "./cloudflare.js";
+import { getHistory, addMessage } from "./db.js";
+import { extractText } from "./extract.js";
+import { createDesignedPdf } from "./file-creator.js";
+import { webSearch, fetchArticle } from "./web-tools.js";
+import { transcribeAudio } from "./voice.js";
+import { addReminder, getDueReminders, markSent } from "./reminders.js";
+import { getConnectLink, executeDirectTool, detectIntent } from "./composio.js";
+
+const OWNER = process.env.OWNER_JID;
+const PHONE_NUMBER = process.env.PAIRING_PHONE;
+const logger = pino({ level: "warn" });
+
+const SYSTEM_PROMPT = `You are a highly intelligent WhatsApp AI assistant. Format responses beautifully for WhatsApp. Use *bold*, _italic_, and line breaks. Be concise.`;
+
+const MAX_CHUNK = 3000;
+
+async function sendLongMessage(sock, jid, text) {
+  const formattedText = formatForWhatsApp(text);
+  if (!formattedText) return;
+
+  for (let i = 0; i < formattedText.length; i += MAX_CHUNK) {
+    await sock.sendMessage(jid, { text: formattedText.slice(i, i + MAX_CHUNK) });
+    if (i + MAX_CHUNK < formattedText.length) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+}
+
+async function generateUntilDone(prompt, system = SYSTEM_PROMPT) {
+  let full = "";
+  let p = prompt;
+  let loops = 0;
+
+  while (loops < 3) {
+    loops++;
+    const res = await textReply(p, system);
+    const piece = String(res || "").trim();
+    if (!piece) break;
+
+    full += (full ? "\n" : "") + piece;
+
+    if (["!", ".", "?", "*", '"'].includes(piece.slice(-1))) break;
+
+    p = `Continue exactly where you stopped: "${piece.slice(-100)}". Do not repeat.`;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+
+  return full;
+}
+
+/* ------------------------------------------------------------------ *
+ * Composio routing
+ * ------------------------------------------------------------------ */
+
+const TOOLKIT_HINTS = [
+  { toolkit: "gmail", re: /\b(gmail|email|e-mail|mail|inbox|draft)\b/i },
+  { toolkit: "github", re: /\b(github|git hub|repo|repos|repository|repositories|issue|issues|readme|pull request)\b/i },
+];
+
+function resolveToolkit(text) {
+  const intent = detectIntent(text);
+  if (intent) return intent.toolkit;
+
+  for (const hint of TOOLKIT_HINTS) {
+    if (hint.re.test(text)) return hint.toolkit;
+  }
+  return null;
+}
+
+async function handleComposio(sock, jid, text) {
+  const toolkit = resolveToolkit(text);
+  if (!toolkit) return false;
+
+  const lower = text.toLowerCase();
+  const wantsSummary = /\b(summar|overview|digest|brief|tldr|tl;dr)\b/.test(lower);
+
+  await sock.sendMessage(jid, { text: `🛠️ _Accessing your ${toolkit}..._` });
+
+  const result = await executeDirectTool(jid, toolkit, text);
+
+  if (!result.ok) {
+    await sock.sendMessage(jid, { text: result.text });
+    return true;
+  }
+
+  // No unprompted summarisation: "read"/"show" prints the clean list.
+  if (!wantsSummary) {
+    await sendLongMessage(sock, jid, result.text);
+    return true;
+  }
+
+  await sock.sendMessage(jid, { text: "📝 _Summarizing results..._" });
+
+  const payload = JSON.stringify(result.raw ?? {}).slice(0, 8000);
+  const summary = await generateUntilDone(
+    `The user asked: "${text}"\n\nHere is the raw data returned from their ${toolkit} account:\n\n${payload}\n\n` +
+      `Summarize it for WhatsApp. If emails: sender, subject, one-line preview. If repos: name and description. ` +
+      `If issues: number, title, state. Do NOT output JSON.`,
+    "You are a helpful assistant. Summarize the data concisely."
+  );
+
+  await sendLongMessage(sock, jid, summary);
+  return true;
+}
+
+/* ------------------------------------------------------------------ *
+ * Message handling
+ * ------------------------------------------------------------------ */
+
+async function handleText(sock, jid, text) {
+  const lower = text.toLowerCase();
+  const userId = jid;
+
+  // 1. CONNECT COMMAND
+  if (lower.startsWith("/connect")) {
+    const appName = lower.replace("/connect", "").trim();
+    if (!appName) {
+      await sock.sendMessage(jid, { text: "Usage: */connect gmail* or */connect github*" });
+      return;
+    }
+    try {
+      await sock.sendMessage(jid, { text: `🔗 _Generating secure link for ${appName}..._` });
+      const link = await getConnectLink(userId, appName);
+      await sock.sendMessage(jid, { text: `🔐 *Connect your ${appName}*\n\nClick this link:\n${link}` });
+    } catch (err) {
+      await sock.sendMessage(jid, { text: `❌ Failed to generate link: ${err.message}` });
+    }
+    return;
+  }
+
+  // 2. REMINDERS
+  const reminderIntent = await extractReminder(text);
+  if (reminderIntent.is_reminder && reminderIntent.task && reminderIntent.minutes) {
+    const ms = reminderIntent.minutes * 60 * 1000;
+    addReminder(jid, reminderIntent.task, Date.now() + ms);
+    await sock.sendMessage(jid, {
+      text: `⏰ *Reminder Set:* I will remind you to _"${reminderIntent.task}"_ in *${reminderIntent.minutes} minutes*.`,
+    });
+    return;
+  }
+
+  // 3. LINK SUMMARY
+  const urlMatch = text.match(/https?:\/\/[^\s]+/);
+  if (urlMatch) {
+    await sock.sendMessage(jid, { text: `🔗 _Reading link..._` });
+    const article = await fetchArticle(urlMatch[0]);
+    if (article && article.content && article.content.length > 50) {
+      const summary = await generateUntilDone(`Summarize this:\n\n${article.content}`);
+      await sendLongMessage(sock, jid, summary);
+      return;
+    }
+  }
+
+  // 4. PDF CREATION
+  if (lower.includes("create pdf") || lower.includes("make pdf") || lower.includes("write pdf")) {
+    let topic = text.replace(/(create|make|write)( a)? pdf/gi, "").trim();
+    if (!topic) topic = "Document";
+    await sock.sendMessage(jid, { text: `📄 _Generating PDF..._` });
+    const content = await generateUntilDone(`Write a comprehensive document about: ${topic}`);
+    const pdfPath = await createDesignedPdf({
+      title: topic,
+      body: content,
+      background_color: "#FFFFFF",
+      text_color: "#333333",
+    });
+    await sock.sendMessage(jid, {
+      document: fs.readFileSync(pdfPath),
+      mimetype: "application/pdf",
+      fileName: `${topic.replace(/[^a-zA-Z0-9]/g, "_")}.pdf`,
+    });
+    fs.unlinkSync(pdfPath);
+    return;
+  }
+
+  // 5. IMAGE GENERATION
+  const actionWords = ["draw", "generate", "create", "make", "paint", "design", "show me", "render"];
+  const imageWords = ["image", "picture", "photo", "art", "artwork", "painting", "drawing"];
+  const hasAction = actionWords.some((w) => lower.includes(w));
+  const hasImage = imageWords.some((w) => lower.includes(w));
+
+  if (hasAction && hasImage) {
+    let prompt = text;
+    for (const w of [...actionWords, ...imageWords, "an", "a", "of", "me", "the", "please"]) {
+      prompt = prompt.replace(new RegExp(`\\b${w}\\b`, "gi"), "");
+    }
+    prompt = prompt.replace(/\s+/g, " ").trim() || text;
+    await sock.sendMessage(jid, { text: `🎨 _Generating image: "${prompt}"..._` });
+    const b64 = await generateImage(prompt);
+    await sock.sendMessage(jid, { image: Buffer.from(b64, "base64"), caption: prompt });
+    return;
+  }
+
+  // 6. COMPOSIO TOOL CALLING (deterministic orchestrator)
+  if (await handleComposio(sock, jid, text)) return;
+
+  // 7. AI ROUTER (SEARCH vs CHAT)
+  const route = await simpleRouter(text);
+  console.log(`[Router] ${route.action}`);
+
+  if (route.action === "search") {
+    await sock.sendMessage(jid, { text: `🔍 _Searching the web..._` });
+    const results = await webSearch(text);
+    if (!results) {
+      await sock.sendMessage(jid, { text: "❌ _Search failed. Try again later._" });
+      return;
+    }
+    const answer = await generateUntilDone(
+      `The user asked: "${text}". Here are the search results:\n\n${results.slice(0, 8000)}\n\nBased ONLY on these results, answer accurately.`,
+      "You are a helpful assistant. Answer based ONLY on provided results."
+    );
+    await sendLongMessage(sock, jid, answer);
+    return;
+  }
+
+  // 8. NORMAL CHAT
+  const history = getHistory(jid, 10);
+  let ctx = text;
+  if (history.length) {
+    ctx = "Previous:\n" + history.map((h) => `${h.role}: ${h.content}`).join("\n") + `\n\nNew: ${text}`;
+  }
+  const reply = await generateUntilDone(ctx);
+  addMessage(jid, "user", text);
+  addMessage(jid, "assistant", reply);
+  await sendLongMessage(sock, jid, reply);
+}
+
+/* ------------------------------------------------------------------ *
+ * Socket lifecycle
+ * ------------------------------------------------------------------ */
+
+async function start() {
+  const { state, saveCreds } = await useMultiFileAuthState("./auth");
+  const sock = makeWASocket({ auth: state, logger });
+
+  sock.ev.on("creds.update", saveCreds);
+
+  setInterval(async () => {
+    try {
+      const due = getDueReminders();
+      for (const r of due) {
+        await sock.sendMessage(r.jid, { text: `⏰ *Reminder:* ${r.text}` }).catch(() => {});
+        markSent(r.id);
+      }
+    } catch (e) {
+      console.error("Reminder error:", e);
+    }
+  }, 10000);
+
+  let pairingRequested = false;
+
+  sock.ev.on("connection.update", async ({ connection, qr, lastDisconnect }) => {
+    if (qr && !sock.authState.creds.registered && !pairingRequested) {
+      pairingRequested = true;
+      if (PHONE_NUMBER) {
+        try {
+          console.log(`\n[PAIRING CODE] ${await sock.requestPairingCode(PHONE_NUMBER)}\n`);
+        } catch {}
+      }
+    }
+    if (connection === "open") console.log("[connected]");
+    if (connection === "close") {
+      if (lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut) start();
+    }
+  });
+
+  sock.ev.on("messages.upsert", async ({ messages }) => {
+    for (const m of messages) {
+      if (!m.message || m.key.fromMe) continue;
+      const jid = m.key.remoteJid;
+      if (OWNER && jid !== OWNER) continue;
+
+      try {
+        const type = Object.keys(m.message)[0];
+
+        if (type === "audioMessage") {
+          const buf = await downloadMediaMessage(m, "buffer", {});
+          await sock.sendMessage(jid, { text: "🎙️ _Transcribing voice note..._" });
+          const text = await transcribeAudio(buf);
+          await sock.sendMessage(jid, { text: `You said: _"${text}"_` });
+          await handleText(sock, jid, text);
+          continue;
+        }
+
+        if (type === "conversation" || type === "extendedTextMessage") {
+          const text = m.message.conversation || m.message.extendedTextMessage?.text || "";
+          if (text.trim()) await handleText(sock, jid, text);
+        } else if (type === "imageMessage") {
+          const buf = await downloadMediaMessage(m, "buffer", {});
+          const caption = m.message.imageMessage.caption || "";
+          if (caption.length > 2) {
+            await sock.sendMessage(jid, { text: `✏️ _Editing image..._` });
+            const resized = await sharp(buf).resize(512, 512, { fit: "inside" }).jpeg().toBuffer();
+            const b64 = await editImage(resized.toString("base64"), caption);
+            await sock.sendMessage(jid, {
+              image: Buffer.from(b64, "base64"),
+              caption: `AI Edit: _"${caption}"_`,
+            });
+          } else {
+            const reply = await visionReply(buf.toString("base64"), "Describe this image in detail.");
+            await sendLongMessage(sock, jid, reply);
+          }
+        } else if (type === "documentMessage") {
+          const doc = m.message.documentMessage;
+          await sock.sendMessage(jid, { text: "📄 _Reading document..._" });
+          const buf = await downloadMediaMessage(m, "buffer", {});
+          let text = await extractText(buf, doc.mimetype, doc.fileName);
+          text = text.replace(/\0/g, "").replace(/[\u0000-\u001F\u007F-\u009F]/g, "");
+          const reply = await generateUntilDone(`Summarize this document:\n\n${text.slice(0, 20000)}`);
+          await sendLongMessage(sock, jid, reply);
+        }
+      } catch (e) {
+        console.error("[error]", e.message);
+        await sock.sendMessage(jid, { text: `Error: ${e.message}` }).catch(() => {});
+      }
+    }
+  });
+}
+
+start();
+__IDX_EOF__
+
+echo "✅ Wrote src/cloudflare.js, src/composio.js, src/index.js"
+node --check src/cloudflare.js && node --check src/composio.js && node --check src/index.js && echo "✅ Syntax OK — restart your bot"
